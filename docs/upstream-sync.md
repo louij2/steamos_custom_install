@@ -107,6 +107,7 @@ these areas, it needs thought rather than a straight port.
 | 10 | One 469-line script | `bin/` + `lib/` modules | Reviewable, and unit-testable with bats |
 | 11 | `set -eu` | `set -euEo pipefail` | `-E` propagates the ERR trap into functions; without it a failure inside a function aborted with **no output at all** |
 | 12 | Assumes the machine booted via UEFI | `require_uefi` checks the firmware before anything destructive | `steamos-chroot` bind-mounts `/sys/firmware/efi/efivars` unconditionally and exits 32 on a legacy-BIOS boot — in the *last* step, with the disk already wiped. Valve never hits it because a Deck is always UEFI; we run on whatever the user happened to boot (issue #12) |
+| 12 | Treats any non-zero exit from `steamos-chroot` as a failed step | `chroot_cmd` has the command report its own exit status on fd 3; if only the teardown failed, it clears the leftover `/tmp/tmp.*` mounts and continues. The disk is also released again before the boot-config steps | `steamos-chroot`'s EXIT trap runs under `set -e`, and its last `rmdir` is unguarded. A busy mount at teardown turns a successful `update-grub` into exit 1 (issue #12, reported upstream as ValveSoftware/SteamOS#2927) |
 
 ## Running it by hand
 
