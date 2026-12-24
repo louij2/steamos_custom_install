@@ -28,19 +28,74 @@ imageroot() {
   cmd btrfs check "$newroot"
 }
 
+# Unmount and remove chroot directories that steamos-chroot left behind on the
+# target disk. Only /tmp/tmp.* directories with a mount from $DISK are touched.
+#   $1 whole-disk device path
+clear_chroot_leftovers() {
+  local disk="$1" entry mnt root
+  local -A roots=()
+  while IFS= read -r entry; do
+    [[ -n $entry ]] || continue
+    mnt="${entry#* }"
+    if [[ $mnt =~ ^(/tmp/tmp\.[^/]+) ]]; then
+      roots["${BASH_REMATCH[1]}"]=1
+    fi
+  done < <(disk_in_use "$disk")
+  for root in "${!roots[@]}"; do
+    einfo "clearing leftover chroot mounts under $root"
+    umount -R "$root" 2>/dev/null || umount -R -l "$root" || ewarn "umount $root failed"
+    rmdir "$root" 2>/dev/null || ewarn "could not remove $root"
+  done
+  return 0
+}
+
+# Run a command inside the target partition set with steamos-chroot.
+#
+# steamos-chroot tears down from an EXIT trap under `set -e`, and its final
+# `rmdir` is not guarded. If a mount under its temp dir is still busy, it exits
+# 1 even though the command inside succeeded: issue #12, upstream
+# ValveSoftware/SteamOS#2927. To tell the two apart, the command reports its
+# own exit status on fd 3, which chroot(1) passes through. If the command
+# succeeded and only the teardown failed, clear what was left and carry on.
+# With no status on fd 3, the failure stands as before.
+#   $1 partset name (A or B), then the command to run
+chroot_cmd() {
+  local partset="$1"; shift
+  local -a chroot=(steamos-chroot --no-overlay --disk "$DISK" --partset "$partset" --)
+  if [[ -n ${DRY_RUN:-} ]]; then
+    cmd "${chroot[@]}" "$@"
+    return 0
+  fi
+  # shellcheck disable=SC2034  # read by the ERR trap in bin/steamos-install
+  LAST_CMD="${chroot[*]@Q} ${*@Q}"
+  showcmd "${chroot[@]}" "$@"
+  local status rc=0 inner=""
+  status="$(mktemp)"
+  # shellcheck disable=SC2016  # $@ and $rc expand inside the chroot's sh
+  "${chroot[@]}" sh -c '"$@"; rc=$?; echo "$rc" >&3; exit "$rc"' sh "$@" 3>"$status" || rc=$?
+  inner="$(head -n1 "$status" 2>/dev/null || true)"
+  rm -f "$status"
+  [[ $rc -eq 0 ]] && return 0
+  if [[ $inner == 0 ]]; then
+    ewarn "the command succeeded, but steamos-chroot's cleanup failed (exit $rc); clearing what it left and continuing"
+    clear_chroot_leftovers "$DISK"
+    return 0
+  fi
+  return "$rc"
+}
+
 # Set up boot configuration in the target partition set.
 #   $1 partset name (A or B)
 finalize_part() {
   local partset="$1"
   estat "Finalizing install part $partset"
-  local -a chroot=(steamos-chroot --no-overlay --disk "$DISK" --partset "$partset" --)
-  cmd "${chroot[@]}" mkdir -p /efi/SteamOS
-  cmd "${chroot[@]}" mkdir -p /esp/SteamOS/conf
-  cmd "${chroot[@]}" steamos-partsets /efi/SteamOS/partsets
-  cmd "${chroot[@]}" steamos-bootconf create --image "$partset" \
+  chroot_cmd "$partset" mkdir -p /efi/SteamOS
+  chroot_cmd "$partset" mkdir -p /esp/SteamOS/conf
+  chroot_cmd "$partset" steamos-partsets /efi/SteamOS/partsets
+  chroot_cmd "$partset" steamos-bootconf create --image "$partset" \
       --conf-dir /esp/SteamOS/conf --efi-dir /efi --set title "$partset"
-  cmd "${chroot[@]}" grub-mkimage
-  cmd "${chroot[@]}" update-grub
+  chroot_cmd "$partset" grub-mkimage
+  chroot_cmd "$partset" update-grub
 }
 
 # Stage a BIOS update for next reboot. OOBE images do not auto-update on boot.
@@ -166,13 +221,16 @@ repair_steps() {
   estat "Imaging OS partition B"
   imageroot "$rootdevice" "$(diskpart "$FS_ROOT_B")"
 
+  # The desktop may have auto-mounted the ESP/EFI partitions formatted above.
+  # A mount there keeps steamos-chroot's teardown busy (issue #12).
+  release_disk "$DISK"
+
   estat "Finalizing boot configurations"
   finalize_part A
   finalize_part B
 
   estat "Finalizing EFI system partition"
-  cmd steamos-chroot --no-overlay --disk "$DISK" --partset A -- \
-      steamcl-install --flags restricted --force-extra-removable
+  chroot_cmd A steamcl-install --flags restricted --force-extra-removable
 }
 
 # Drop into the primary OS partset.
